@@ -704,9 +704,29 @@ def parse_finance(file_path: str) -> Optional[pd.DataFrame]:
         named = COLUMN_NAMES.get(type_id, [])
         n = len(expanded.columns)
         if len(named) >= n:
-            expanded.columns = named[:n]
+            cols = list(named[:n])
         else:
-            expanded.columns = list(named) + [f"col_{i}" for i in range(len(named), n)]
+            cols = list(named) + [f"col_{i}" for i in range(len(named), n)]
+        # 列名去重：Rust 源含重复列名(如 net_incr_fund_borr_ofi / sales_cash_flow)，
+        # 重复的加 _2/_3 后缀。否则 DataFrame 有重复列，row[col] 返回 Series，
+        # _paginate_data 的 pd.isna 会报 "truth value of a Series is ambiguous"
+        seen: Dict[str, int] = {}
+        unique_cols: List[str] = []
+        for c in cols:
+            if c in seen:
+                seen[c] += 1
+                unique_cols.append(f"{c}_{seen[c]}")
+            else:
+                seen[c] = 1
+                unique_cols.append(c)
+        expanded.columns = unique_cols
+        # 丢弃 Rust 占位列 (__extra_N)：QMT 二进制中尚未逆向命名的尾部字段，无业务含义
+        keep = [c for c in unique_cols if not c.startswith("__extra_")]
+        expanded = expanded[keep]
         df = pd.concat([df[meta_cols].reset_index(drop=True), expanded], axis=1)
+
+    # 按 report_date 降序排列（最新财报在前），符合阅读习惯
+    if "report_date" in df.columns and not df.empty:
+        df = df.sort_values("report_date", ascending=False, na_position="last").reset_index(drop=True)
 
     return df
