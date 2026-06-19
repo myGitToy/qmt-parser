@@ -138,10 +138,9 @@ def parse_daily_kline(path: str, start: str, end: str) -> Optional[pd.DataFrame]
 
     # --- 后处理，模拟API业务逻辑 ---
     df_raw: pd.DataFrame = pd.DataFrame(kline_data_raw)
-    
-    # 将时间转换为日期格式，去除时分秒信息
-    df_raw['time'] = df_raw['time'].dt.date
-    df_raw['time'] = pd.to_datetime(df_raw['time'])
+
+    # 将时间归一化到日期（去除时分秒），但保持 pd.Timestamp 类型
+    df_raw['time'] = df_raw['time'].dt.normalize()
     df_raw.set_index('time', inplace=True)
     
     # 去除重复日期，保留第一个记录
