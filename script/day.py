@@ -152,6 +152,8 @@ def parse_daily_kline(path: str, start: str, end: str) -> Optional[pd.DataFrame]
     # 按 start/end 参数过滤日期范围（替代原先 reindex 的隐式过滤）
     start_dt = pd.Timestamp(f"{start_date_validated[:4]}-{start_date_validated[4:6]}-{start_date_validated[6:8]}")
     end_dt = pd.Timestamp(f"{end_date_validated[:4]}-{end_date_validated[4:6]}-{end_date_validated[6:8]}")
+    # 转换索引为无时区时间戳以便比较
+    df_final.index = df_final.index.tz_localize(None)
     df_final = df_final[(df_final.index >= start_dt) & (df_final.index <= end_dt)]
     df_final.dropna(inplace=True)
 
