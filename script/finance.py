@@ -19,12 +19,12 @@ import pandas as pd
 FINANCE_TYPE_MAP: Dict[str, Dict[str, Any]] = {
     "7001": {"name": "资产负债表", "stride": 1264, "num_columns": 156},
     "7002": {"name": "利润表", "stride": 664, "num_columns": 80},
-    "7003": {"name": "现金流量表", "stride": 920, "num_columns": 111},
-    "7004": {"name": "股本结构", "stride": 56, "num_columns": 4},
-    "7005": {"name": "股东户数", "stride": 64, "num_columns": 6},
+    "7003": {"name": "现金流表", "stride": 920, "num_columns": 111},
+    "7004": {"name": "股本表", "stride": 56, "num_columns": 4},
+    "7005": {"name": "股东数", "stride": 64, "num_columns": 6},
     "7006": {"name": "十大流通股东", "stride": 416, "num_columns": 5},
     "7007": {"name": "十大股东", "stride": 416, "num_columns": 5},
-    "7008": {"name": "财务比率", "stride": 344, "num_columns": 41},
+    "7008": {"name": "主要指标", "stride": 344, "num_columns": 41},
 }
 
 COLUMN_NAMES: Dict[str, List[str]] = {
