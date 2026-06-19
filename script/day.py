@@ -105,8 +105,8 @@ def parse_daily_kline(path: str, start: str, end: str) -> Optional[pd.DataFrame]
 
                 # Bytes 8-11: Unix时间戳解析
                 ts_seconds: int = struct.unpack('<I', record_bytes[8:12])[0]
-                # 将UTC时间戳转换为上海时区时间
-                kline['time'] = pd.to_datetime(ts_seconds, unit='s', origin='unix').tz_localize('UTC').tz_convert('Asia/Shanghai')
+                # 直接使用UTC时间戳，避免时区比较问题
+                kline['time'] = pd.to_datetime(ts_seconds, unit='s', origin='unix')
 
                 # Bytes 12-27: OHLC价格数据解析（开高低收，缩放因子1000）
                 kline['open'] = struct.unpack('<I', record_bytes[12:16])[0] / price_scale   # 开盘价
@@ -150,8 +150,8 @@ def parse_daily_kline(path: str, start: str, end: str) -> Optional[pd.DataFrame]
     df_final: pd.DataFrame = df_raw
 
     # 按 start/end 参数过滤日期范围（替代原先 reindex 的隐式过滤）
-    start_dt = pd.Timestamp(f"{start_date_validated[:4]}-{start_date_validated[4:6]}-{start_date_validated[6:8]}").tz_localize('Asia/Shanghai')
-    end_dt = pd.Timestamp(f"{end_date_validated[:4]}-{end_date_validated[4:6]}-{end_date_validated[6:8]}").tz_localize('Asia/Shanghai')
+    start_dt = pd.Timestamp(f"{start_date_validated[:4]}-{start_date_validated[4:6]}-{start_date_validated[6:8]}")
+    end_dt = pd.Timestamp(f"{end_date_validated[:4]}-{end_date_validated[4:6]}-{end_date_validated[6:8]}")
     df_final = df_final[(df_final.index >= start_dt) & (df_final.index <= end_dt)]
     df_final.dropna(inplace=True)
 
