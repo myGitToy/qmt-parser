@@ -181,7 +181,7 @@ def parse_daily_kline(path: str, start: str, end: str) -> Optional[pd.DataFrame]
     df_final.rename(columns={'index': 'time_date'}, inplace=True)
 
     # 将日期转换为毫秒时间戳
-    df_final['time'] = (df_final['time_date'] - pd.Timestamp("1970-01-01")) // pd.Timedelta('1ms')
+    df_final['datetime'] = (df_final['time_date'] - pd.Timestamp("1970-01-01")) // pd.Timedelta('1ms')
     df_final['settlementPrice'] = 0.0  # 结算价固定为0.0
 
     # 确保数值类型正确
@@ -195,10 +195,10 @@ def parse_daily_kline(path: str, start: str, end: str) -> Optional[pd.DataFrame]
 
     df_final['settlementPrice'] = 0.0  # 结算价固定为0.0
 
-    # 按照标准顺序重新组织列
+    # 按照标准顺序重新组织列（使用 datetime 而非 time，与前端期望一致）
     column_order: List[str] = [
-        'time', 'open', 'high', 'low', 'close', 
-        'volume', 'amount', 'settlementPrice', 
+        'datetime', 'open', 'high', 'low', 'close',
+        'volume', 'amount', 'settlementPrice',
         'openInterest', 'preClose', 'suspendFlag'
     ]
     df_final = df_final[column_order]

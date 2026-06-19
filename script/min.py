@@ -49,7 +49,7 @@ def parse_1min_kline(file_path: str) -> Optional[pd.DataFrame]:
                 # Bytes 8-11: Unix时间戳解析
                 ts_seconds: int = struct.unpack('<I', record_bytes[8:12])[0]
                 # 将UTC时间戳转换为上海时区时间
-                kline['time'] = pd.to_datetime(ts_seconds, unit='s', utc=True).tz_convert('Asia/Shanghai')
+                kline['datetime'] = pd.to_datetime(ts_seconds, unit='s', utc=True).tz_convert('Asia/Shanghai')
 
                 # Bytes 12-27: OHLC价格数据解析（开高低收）
                 kline['open'] = struct.unpack('<I', record_bytes[12:16])[0] / price_scale   # 开盘价
@@ -84,11 +84,14 @@ def parse_1min_kline(file_path: str) -> Optional[pd.DataFrame]:
         return pd.DataFrame()
 
     df: pd.DataFrame = pd.DataFrame(kline_data)
-    
+
+    # 将 datetime 转换为毫秒时间戳（与前端期望一致）
+    df['datetime'] = (df['datetime'] - pd.Timestamp("1970-01-01", tz='UTC')) // pd.Timedelta('1ms')
+
     # 按照标准顺序重新组织列
     column_order: List[str] = [
-        'time', 'open', 'high', 'low', 'close', 
-        'volume', 'amount', 'settlementPrice', 
+        'datetime', 'open', 'high', 'low', 'close',
+        'volume', 'amount', 'settlementPrice',
         'openInterest', 'preClose', 'suspendFlag'
     ]
     df = df[column_order]
