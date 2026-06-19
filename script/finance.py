@@ -725,8 +725,12 @@ def parse_finance(file_path: str) -> Optional[pd.DataFrame]:
         expanded = expanded[keep]
         df = pd.concat([df[meta_cols].reset_index(drop=True), expanded], axis=1)
 
-    # 按 report_date 降序排列（最新财报在前），符合阅读习惯
+    # 按 report_date 降序（最新财报在前），同报告期内按 announce_date 降序（最新修正版在前）
+    # 这样 drop_duplicates(keep="first") 即可取每个报告期的最新修正版，用于防未来函数
     if "report_date" in df.columns and not df.empty:
-        df = df.sort_values("report_date", ascending=False, na_position="last").reset_index(drop=True)
+        sort_cols = ["report_date"]
+        if "announce_date" in df.columns:
+            sort_cols.append("announce_date")
+        df = df.sort_values(sort_cols, ascending=False, na_position="last").reset_index(drop=True)
 
     return df
