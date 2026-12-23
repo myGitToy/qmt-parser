@@ -1,177 +1,295 @@
-import struct
-import pandas as pd
+"""MiniQMT/QMT 本地 tick（分笔）.dat 解析。
+
+文件布局（2026-12 实测：RustFS qmt 桶 2026-06~12 抽样 + 本仓 2025-05 样本）::
+
+    [文件头 32B，仅新格式有] + N × 144B 定长记录（小端，36 × uint32）
+
+- 文件头无魔数、逐文件不同（疑似哈希/MAC），只能按结构判定：新格式 ``len % 144 == 32``，
+  旧格式 ``len % 144 == 0``；再用「时间戳步长恒为整秒」做结构校验兜底。
+- 记录 36 个 u32（下标即 4 字节字的偏移）：
+
+  ====  =======================  ==========================================================
+  字    列                       含义
+  ====  =======================  ==========================================================
+  w0    raw_qmt_timestamp        毫秒。日基准逐日任意变化（无公式），只能靠文件内结构锚定，
+                                见 :func:`estimate_daily_base`
+  w1    qmt_status_field_1_raw   未解码
+  w2    last_price               ×1000 定点
+  w3    qmt_status_field_2_raw   未解码
+  w4    amount_raw               当日累计成交额（元），uint32，超 2^32 回绕；``amount`` 为还原值
+  w5    qmt_w05_raw              未解码
+  w6    volume                  当日累计成交量（手）
+  w7    market_phase_status      12=集合竞价 13=连续竞价 14/15/18/22/23=其它阶段；旧格式恒 0
+  w8    qmt_w08_raw              未解码
+  w9    transactionNum           成交笔数（会话内单调不减、盘后计数器归零；未对照官方文档）
+  w10   qmt_w10_raw              未解码（ETF 上非零）
+  w11   open                     当日开盘价 ×1000
+  w12   high                     当日最高价 ×1000
+  w13   low                      当日最低价 ×1000
+  w14   qmt_w14_raw              未解码
+  w15   last_close              ×1000 定点
+  w16   askPrice[0..4]           ×1000 定点
+  w21   askVol[0..4]
+  w26   bidPrice[0..4]           ×1000 定点
+  w31   bidVol[0..4]
+  ====  =======================  ==========================================================
+
+36 个字全部有列：认识的用语义名，不认识的以 ``qmt_wNN_raw`` 原样保留，记录级无损。
+"""
+import logging
 import os
+import sys
+from typing import List, Optional, Tuple
+
 import numpy as np
-from typing import Optional, Dict, Any, List
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+RECORD_SIZE: int = 144           # 每条 tick 记录的字节数（36 × uint32）
+HEADER_SIZE: int = 32            # 新格式文件头
+WORD_COUNT: int = RECORD_SIZE // 4
+PRICE_SCALE: float = 1000.0      # 价格缩放因子，原始价格需要除以1000
+_U32: int = 1 << 32
+# 单记录结构校验用：价格字段（×1000）的上界，10 万元；记录里存价格的字的下标
+_PRICE_PLAUSIBLE_MAX: int = 100_000 * 1000
+_PRICE_WORDS: List[int] = [2, 11, 12, 13, 15, 16, 17, 18, 19, 20, 26, 27, 28, 29, 30]
+
+# 集合竞价相位码（旧格式相位恒 0，同样视为从集合竞价起算）
+_CALL_AUCTION_PHASE_CODES: List[int] = [12, 0]
+
+# 时间锚点（自午夜起的毫秒）。开盘/午休空档是文件内唯一可靠的时钟参照
+_AUCTION_OPEN_MS: int = 9 * 3_600_000 + 15 * 60_000     # 09:15:00 集合竞价开始
+_CONT_OPEN_MS: int = 9 * 3_600_000 + 30 * 60_000       # 09:30:00 连续竞价开始
+_PM_OPEN_MS: int = 13 * 3_600_000                      # 13:00:00 午后开盘
+_OPEN_GAP_MS: Tuple[int, int] = (240_000, 400_000)     # 09:25 集合竞价收盘 -> 09:30（~300s）
+_LUNCH_GAP_MS: Tuple[int, int] = (5_000_000, 5_800_000)  # 午休（~5400s）
+_OPEN_WINDOW_MS: int = 2_400_000                       # 开盘空档只可能出现在文件头 40 分钟内
+
+COLUMNS: List[str] = [
+    "date", "raw_qmt_timestamp", "time", "sec_of_day",
+    "last_price", "open", "high", "low", "last_close",
+    "amount", "amount_raw", "volume", "pvolume", "tickvol",
+    "market_phase_status", "stockStatus",
+    "qmt_status_field_1_raw", "qmt_status_field_2_raw", "lastSettlementPrice",
+    "askPrice", "bidPrice", "askVol", "bidVol",
+    "settlementPrice", "transactionNum", "pe",
+    "qmt_w05_raw", "qmt_w08_raw", "qmt_w10_raw", "qmt_w14_raw",
+]
+
+
+def estimate_daily_base(raw_ts, phases=None) -> Tuple[int, str]:
+    """估计当日 0 点对应的 raw_qmt_timestamp（毫秒）。
+
+    QMT 的时间戳基准逐日任意变化，没有公式，只能靠文件内的结构锚定：
+
+    - ``open``：第一个 ~300 秒空档之后的 tick = 09:30:00（09:25 集合竞价收盘到连续竞价开始）。
+    - ``lunch``：没有开盘空档时，用午休空档之后的 tick = 13:00:00。
+    - ``first``：两个空档都没有的兜底——首条 tick 在集合竞价（或相位未知）时视作 09:15:00，
+      否则视作 09:30:00。这是推测，盘中 09:25 之前的半截文件会走到这里。
+
+    Args:
+        raw_ts: raw_qmt_timestamp 序列（按文件顺序）。
+        phases: 可选，对应的 market_phase_status 序列，仅 ``first`` 分支用到。
+
+    Returns:
+        (base_ms, anchor)，anchor ∈ {``open``, ``lunch``, ``first``}。
+    """
+    ts = np.asarray(raw_ts, dtype=np.int64)
+    if ts.size >= 2:
+        gaps = np.diff(ts)
+        elapsed = ts[:-1] - ts[0]
+        lo, hi = _OPEN_GAP_MS
+        # 限定在开盘窗口内：盘中临时停牌造成的长空档不能被当成开盘
+        hits = np.flatnonzero((gaps >= lo) & (gaps <= hi) & (elapsed <= _OPEN_WINDOW_MS))
+        if hits.size:
+            return int(ts[hits[0] + 1] - _CONT_OPEN_MS), "open"
+        lo, hi = _LUNCH_GAP_MS
+        hits = np.flatnonzero((gaps >= lo) & (gaps <= hi))
+        if hits.size:
+            return int(ts[hits[0] + 1] - _PM_OPEN_MS), "lunch"
+    in_auction = phases is None or not len(phases) or int(phases[0]) in _CALL_AUCTION_PHASE_CODES
+    return int(ts[0]) - (_AUCTION_OPEN_MS if in_auction else _CONT_OPEN_MS), "first"
+
+
+def _looks_like_tick_stream(raw: bytes, offset: int) -> bool:
+    """结构校验：前若干条记录的时间戳必须递增且步长为整秒（QMT tick 步长 1~9 秒）。
+
+    错位的流里 w0 落在别的字段上（带头文件按偏移 0 切时落到恒 0 的保留字），步长不满足。
+    """
+    n = (len(raw) - offset) // RECORD_SIZE
+    if n == 0:
+        return False
+    m = min(n, 64)
+    words = np.frombuffer(raw, dtype="<u4", count=m * WORD_COUNT, offset=offset).reshape(m, WORD_COUNT)
+    if n == 1:
+        # 只有一条记录时没有步长可查，退而看记录自身像不像 tick：时间戳非零、价格字段不越界
+        # （错位后 w0/w2 落到文件头或相邻字段上，量级完全不同）
+        return bool(words[0, 0] > 0 and (words[0, _PRICE_WORDS] < _PRICE_PLAUSIBLE_MAX).all())
+    ts = words[:, 0]
+    step = np.diff(ts.astype(np.int64))
+    ok = (step > 0) & (step % 1000 == 0) & (step < 86_400_000)
+    return bool(ok.mean() >= 0.9)
+
+
+def _record_offset(raw: bytes) -> int:
+    """记录区起始偏移：HEADER_SIZE（带头的新格式）或 0（旧格式）。"""
+    size = len(raw)
+    rem = size % RECORD_SIZE
+    if rem == HEADER_SIZE:
+        candidates = (HEADER_SIZE, 0)
+    else:
+        # 旧格式（rem == 0）与残尾文件（其它余数）：先按无头试，再按带头试
+        candidates = (0, HEADER_SIZE)
+    for offset in candidates:
+        if size - offset >= RECORD_SIZE and _looks_like_tick_stream(raw, offset):
+            return offset
+    offset = HEADER_SIZE if rem == HEADER_SIZE else 0
+    if size - offset >= RECORD_SIZE:
+        logger.warning("tick 记录区结构校验未通过，按长度特征取偏移 %d（文件 %d 字节）", offset, size)
+    return offset
+
+
+def _unwrap_amount(amount_raw, volume) -> np.ndarray:
+    """uint32 回绕还原 → 当日累计成交额（元，float64）。
+
+    文件里有两套计数器：
+    - 当日主计数器：连续竞价全天累计，收盘汇总那条也回到它。volume 不低于此前最大值即视为它，
+      raw 回落就是回绕，加 2^32。
+    - 独立计数器：盘后固定价格交易等阶段 volume 低于此前最大值，amount/volume 从头另起一套，
+      不能当成回绕。
+
+    局限：文件若不从 09:15 起算而首条 raw 已经回绕过，回绕次数无从得知——``amount_raw`` 保留原值。
+    """
+    raw = np.asarray(amount_raw, dtype=np.int64)
+    vol = np.asarray(volume, dtype=np.int64)
+    out = np.empty(raw.size, dtype=np.float64)
+    day_wraps, day_prev, max_vol = 0, None, -1
+    sub_wraps, sub_prev, sub_prev_vol = 0, None, None
+    for i in range(raw.size):
+        a, v = int(raw[i]), int(vol[i])
+        if v >= max_vol:
+            if day_prev is not None and a < day_prev:
+                day_wraps += 1
+            out[i] = a + day_wraps * _U32
+            day_prev, max_vol = a, v
+            sub_prev = sub_prev_vol = None
+        else:
+            if sub_prev is None or v < sub_prev_vol:
+                sub_wraps = 0      # 独立计数器重新起算
+            elif a < sub_prev:
+                sub_wraps += 1
+            out[i] = a + sub_wraps * _U32
+            sub_prev, sub_prev_vol = a, v
+    return out
+
+
+def decode_ticks(raw: bytes, date_str: str) -> pd.DataFrame:
+    """解码 tick 文件内容。无完整记录时返回空 DataFrame（带列）。"""
+    offset = _record_offset(raw)
+    n = (len(raw) - offset) // RECORD_SIZE
+    if n <= 0:
+        return pd.DataFrame(columns=COLUMNS)
+    words = np.frombuffer(raw, dtype="<u4", count=n * WORD_COUNT, offset=offset)
+    words = words.reshape(n, WORD_COUNT).astype(np.int64)
+
+    ts = words[:, 0]
+    base, anchor = estimate_daily_base(ts, words[:, 7])
+    if anchor == "first":
+        logger.warning("tick 时间锚点退化为首条记录推测（无开盘/午休空档）: %s", date_str)
+    sec = (ts - base) // 1000
+    hh, mm, ss = sec // 3600 % 24, sec // 60 % 60, sec % 60
+
+    data: dict = {
+        "date": date_str,
+        "raw_qmt_timestamp": ts,
+        "time": ["%02d:%02d:%02d" % t for t in zip(hh, mm, ss)],
+        "sec_of_day": (ts - base) / 1000.0,
+        "last_price": words[:, 2] / PRICE_SCALE,
+        "open": words[:, 11] / PRICE_SCALE,
+        "high": words[:, 12] / PRICE_SCALE,
+        "low": words[:, 13] / PRICE_SCALE,
+        "last_close": words[:, 15] / PRICE_SCALE,
+        "amount": _unwrap_amount(words[:, 4], words[:, 6]),
+        "amount_raw": words[:, 4],
+        "volume": words[:, 6],
+        # 占位列：当前记录布局里没有对应字段，保留以兼容既有调用方
+        "pvolume": 0,
+        "tickvol": 0,
+        "market_phase_status": words[:, 7],
+        "stockStatus": 0,
+        "qmt_status_field_1_raw": words[:, 1],
+        "qmt_status_field_2_raw": words[:, 3],
+        "lastSettlementPrice": np.nan,
+        "askPrice": (words[:, 16:21] / PRICE_SCALE).tolist(),
+        "bidPrice": (words[:, 26:31] / PRICE_SCALE).tolist(),
+        "askVol": words[:, 21:26].tolist(),
+        "bidVol": words[:, 31:36].tolist(),
+        "settlementPrice": np.nan,
+        "transactionNum": words[:, 9],
+        "pe": np.nan,
+        "qmt_w05_raw": words[:, 5],
+        "qmt_w08_raw": words[:, 8],
+        "qmt_w10_raw": words[:, 10],
+        "qmt_w14_raw": words[:, 14],
+    }
+    df = pd.DataFrame(data)
+    df.attrs["time_anchor"] = anchor
+    return df[COLUMNS]
+
 
 def parse_ticks(path: str) -> Optional[pd.DataFrame]:
-    """
-    解析miniqmt的tick数据文件 (.dat) 并返回一个Pandas DataFrame。
-    
+    """解析 miniqmt 的 tick 数据文件 (.dat) 并返回一个 Pandas DataFrame。
+
+    列含义见模块文档。``date`` 取文件名首段（``20261210.dat`` → ``"20261210"``）；
+    ``time`` / ``sec_of_day`` 由 :func:`estimate_daily_base` 锚定。
+
     Args:
-        path (str): tick数据文件路径，必须是.dat格式
-        
+        path (str): tick 数据文件路径，必须是 .dat 格式
+
     Returns:
-        Optional[pd.DataFrame]: 解析成功返回DataFrame，失败返回None
-        
+        Optional[pd.DataFrame]: 解析成功返回 DataFrame（无完整记录时为空表）；
+                文件不存在 / 读取失败返回 None
+
     Raises:
-        TypeError: 当path不是字符串时
+        TypeError: 当 path 不是字符串时
         ValueError: 当文件路径为空或格式不正确时
     """
     # 参数校验
     if not isinstance(path, str):
         raise TypeError(f"path必须是字符串类型，当前类型: {type(path)}")
-    
     if not path.strip():
         raise ValueError("文件路径不能为空")
-    
-    if not path.lower().endswith('.dat'):
+    if not path.lower().endswith(".dat"):
         raise ValueError("文件必须是.dat格式")
-    
+
     if not os.path.exists(path):
-        print(f"错误: 文件 {path} 不存在。")
+        logger.error("文件 %s 不存在", path)
         return None
 
     # 从文件名提取日期信息
-    filename: str = os.path.basename(path)
-    date_str: str = filename.split('.')[0]
-
-    ticks_data: List[Dict[str, Any]] = []
-    record_size: int = 144  # 每条tick记录的字节大小
-    price_scale: float = 1000.0  # 价格缩放因子，原始价格需要除以1000
-
-    # 集合竞价阶段的状态码
-    CALL_AUCTION_PHASE_CODES: List[int] = [12]
+    date_str: str = os.path.basename(path).split(".")[0]
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        logger.error("读取文件 %s 失败: %s", path, e)
+        return None
 
     try:
-        with open(path, 'rb') as f:
-            while True:
-                # 读取一条tick记录
-                record_bytes: bytes = f.read(record_size)
-                if not record_bytes or len(record_bytes) < record_size:
-                    break
-
-                tick: Dict[str, Any] = {}
-
-                # 基础时间和状态信息解析
-                tick['date'] = date_str
-                tick['raw_qmt_timestamp'] = struct.unpack('<I', record_bytes[0:4])[0]  # QMT原始时间戳
-
-                # QMT状态字段（用于调试和完整性检查）
-                tick['qmt_status_field_1_raw'] = struct.unpack('<I', record_bytes[4:8])[0]
-                tick['qmt_status_field_2_raw'] = struct.unpack('<I', record_bytes[12:16])[0]
-
-                # 核心交易数据解析
-                raw_last_price: int = struct.unpack('<I', record_bytes[8:12])[0]
-                raw_amount: int = struct.unpack('<I', record_bytes[16:20])[0]
-                raw_volume: int = struct.unpack('<I', record_bytes[24:28])[0]
-
-                # 市场阶段状态（12=集合竞价，其他=连续竞价）
-                market_phase_status: int = struct.unpack('<I', record_bytes[28:32])[0]
-                tick['market_phase_status'] = market_phase_status
-
-                # 昨收价
-                tick['last_close'] = struct.unpack('<I', record_bytes[60:64])[0] / price_scale
-
-                # 初始化核心交易数据字段
-                tick['last_price'] = np.nan
-                tick['amount'] = np.nan
-                tick['volume'] = np.nan
-
-                # 初始化买卖盘数据（5档）
-                ask_prices_list: List[float] = [np.nan] * 5  # 卖价
-                ask_vols_list: List[int] = [0] * 5           # 卖量
-                bid_prices_list: List[float] = [np.nan] * 5  # 买价
-                bid_vols_list: List[int] = [0] * 5           # 买量
-
-                # 根据市场阶段处理不同的数据结构
-                if market_phase_status in CALL_AUCTION_PHASE_CODES:
-                    # 集合竞价阶段：没有实际成交，只有参考价和累计委托量
-                    tick['last_price'] = 0.0
-                    tick['amount'] = 0.0
-                    tick['volume'] = 0
-
-                    # 集合竞价参考价（买卖双方都使用同一个参考价）
-                    ref_price: float = struct.unpack('<I', record_bytes[64:68])[0] / price_scale
-                    ask_prices_list[0] = ref_price
-                    bid_prices_list[0] = ref_price
-
-                    # 集合竞价累计委托量
-                    ask_vols_list[0] = struct.unpack('<I', record_bytes[84:88])[0]   # askVol[0]
-                    ask_vols_list[1] = struct.unpack('<I', record_bytes[88:92])[0]   # askVol[1]
-                    bid_vols_list[0] = struct.unpack('<I', record_bytes[124:128])[0] # bidVol[0]
-
-                else:
-                    # 连续竞价阶段：处理实际成交数据和5档买卖盘
-                    tick['last_price'] = raw_last_price / price_scale
-                    tick['amount'] = float(raw_amount)
-                    tick['volume'] = raw_volume
-
-                    # 解析5档买卖盘数据
-                    for i in range(5):
-                        # 卖盘价格和数量
-                        ask_prices_list[i] = struct.unpack('<I', record_bytes[64 + i * 4 : 68 + i * 4])[0] / price_scale
-                        ask_vols_list[i] = struct.unpack('<I', record_bytes[84 + i * 4 : 88 + i * 4])[0]
-                        # 买盘价格和数量
-                        bid_prices_list[i] = struct.unpack('<I', record_bytes[104 + i * 4 : 108 + i * 4])[0] / price_scale
-                        bid_vols_list[i] = struct.unpack('<I', record_bytes[124 + i * 4 : 128 + i * 4])[0]
-
-                # 存储买卖盘数据
-                tick['askPrice'] = ask_prices_list
-                tick['askVol'] = ask_vols_list
-                tick['bidPrice'] = bid_prices_list
-                tick['bidVol'] = bid_vols_list
-
-                # 添加其他必要字段（当前tick结构中无法直接获取的数据）
-                tick['open'] = np.nan
-                tick['high'] = np.nan
-                tick['low'] = np.nan
-                tick['pvolume'] = 0
-                tick['tickvol'] = 0
-                tick['stockStatus'] = 0
-                tick['lastSettlementPrice'] = np.nan
-                tick['settlementPrice'] = np.nan
-                tick['transactionNum'] = np.nan
-                tick['pe'] = np.nan
-                tick['time'] = np.nan
-
-                ticks_data.append(tick)
-
-    except FileNotFoundError:
-        print(f"错误: 文件 {path} 未找到。")
+        return decode_ticks(raw, date_str)
+    except Exception as e:  # noqa: BLE001  与旧实现一致：解析异常不外抛
+        logger.error("解析文件 %s 时发生错误: %s", path, e)
         return None
-    except Exception as e:
-        print(f"解析文件 {path} 时发生错误: {e}")
-        return None
-
-    if not ticks_data:
-        return pd.DataFrame()
-
-    df: pd.DataFrame = pd.DataFrame(ticks_data)
-
-    # 按照标准顺序重新组织列
-    desired_columns: List[str] = [
-        'date', 'raw_qmt_timestamp', 'time',
-        'last_price', 'open', 'high', 'low', 'last_close',
-        'amount', 'volume', 'pvolume', 'tickvol',
-        'market_phase_status', 'stockStatus',
-        'qmt_status_field_1_raw', 'qmt_status_field_2_raw',
-        'lastSettlementPrice',
-        'askPrice', 'bidPrice', 'askVol', 'bidVol',
-        'settlementPrice', 'transactionNum', 'pe'
-    ]
-    present_columns: List[str] = [col for col in desired_columns if col in df.columns]
-    df = df[present_columns]
-
-    return df
 
 
 if __name__ == "__main__":
-    file_to_parse = "/mnt/data/trade/qmtdata/datadir/SZ/0/000001/20250606.dat"
+    # 快速 CLI：解析并打印首尾记录
+    file_to_parse = sys.argv[1] if len(sys.argv) > 1 else "/mnt/data/trade/qmtdata/datadir/SZ/0/000001/20250606.dat"
     df_ticks = parse_ticks(file_to_parse)
 
     if df_ticks is not None and not df_ticks.empty:
-        print(f"解析器: 成功解析 {len(df_ticks)} 条tick数据。")
+        print(f"解析器: 成功解析 {len(df_ticks)} 条tick数据（时间锚点 {df_ticks.attrs.get('time_anchor')}）。")
         pd.set_option('display.max_columns', None)
         pd.set_option('display.width', 1000)
 
@@ -179,21 +297,5 @@ if __name__ == "__main__":
         print(df_ticks.head())
         print("\nDataFrame 后5行:")
         print(df_ticks.tail())
-
-        print("\n对比集合竞价 (第一行) askPrice/askVol 和 bidPrice/bidVol:")
-        if len(df_ticks) > 0:
-            first_tick = df_ticks.iloc[0]
-            print(f"  Ask Price: {first_tick['askPrice']}")
-            print(f"  Ask Volume: {first_tick['askVol']}")
-            print(f"  Bid Price: {first_tick['bidPrice']}")
-            print(f"  Bid Volume: {first_tick['bidVol']}")
-
-        print("\n对比连续竞价 (最后一行) askPrice/askVol 和 bidPrice/bidVol:")
-        if len(df_ticks) > 0:
-            last_tick = df_ticks.iloc[-1]
-            print(f"  Ask Price: {last_tick['askPrice']}")
-            print(f"  Ask Volume: {last_tick['askVol']}")
-            print(f"  Bid Price: {last_tick['bidPrice']}")
-            print(f"  Bid Volume: {last_tick['bidVol']}")
     else:
         print("解析器: 未能解析数据或文件为空。")
